@@ -16,7 +16,9 @@ import (
 
 	"github.com/agustadewa/dummyif/internal/api"
 	"github.com/agustadewa/dummyif/internal/ifmanager"
+	mcpserver "github.com/agustadewa/dummyif/internal/mcp"
 	"github.com/gin-gonic/gin"
+	"github.com/mark3labs/mcp-go/server"
 )
 
 //go:embed all:ui/dist
@@ -38,6 +40,9 @@ func main() {
 	// Create API handler
 	handler := api.NewHandler(ifManager)
 
+	// Create MCP server for SSE endpoint
+	mcpServer := mcpserver.NewDummyIFMCPServer(ifManager)
+
 	// Set Gin to release mode in production
 	if os.Getenv("GIN_MODE") == "" {
 		gin.SetMode(gin.ReleaseMode)
@@ -45,6 +50,18 @@ func main() {
 
 	// Create Gin router
 	router := gin.Default()
+
+	// MCP SSE endpoint
+	baseURL := fmt.Sprintf("http://localhost:%d", *port)
+	sseServer := server.NewSSEServer(mcpServer,
+		server.WithBaseURL(baseURL),
+		server.WithSSEEndpoint("/sse"),
+		server.WithMessageEndpoint("/message"),
+	)
+
+	// Mount SSE server - it implements http.Handler
+	router.GET("/sse", gin.WrapH(sseServer.SSEHandler()))
+	router.POST("/message", gin.WrapH(sseServer.MessageHandler()))
 
 	// API routes
 	apiGroup := router.Group("/api")
@@ -65,65 +82,73 @@ func main() {
 		}
 	}
 
-	// Serve embedded UI or proxy to dev server
-	if os.Getenv("DEV_MODE") == "true" {
-		// Development mode: proxy to Vite dev server
-		log.Println("Running in development mode - proxying to Vite dev server at http://localhost:5173")
-		router.NoRoute(func(c *gin.Context) {
-			c.Redirect(http.StatusTemporaryRedirect, "http://localhost:5173"+c.Request.URL.Path)
-		})
-	} else {
-		// Production mode: serve embedded UI
-		uiFS, err := fs.Sub(embeddedUI, "ui/dist")
-		if err != nil {
-			log.Fatalf("Failed to load embedded UI: %v", err)
-		}
-
-		// Serve all static files and SPA routes
-		router.NoRoute(func(c *gin.Context) {
-			path := c.Request.URL.Path
-
-			// Remove leading slash for file system
-			filePath := path
-			if filePath == "/" {
-				filePath = "index.html"
-			} else {
-				filePath = filePath[1:] // Remove leading slash
-			}
-
-			// Try to read and serve the file
-			data, err := fs.ReadFile(uiFS, filePath)
-			if err == nil {
-				// Determine content type
-				contentType := "text/html"
-				if len(filePath) > 3 {
-					ext := filePath[len(filePath)-3:]
-					switch ext {
-					case ".js":
-						contentType = "application/javascript"
-					case "css":
-						contentType = "text/css"
-					case "svg":
-						contentType = "image/svg+xml"
-					case "png":
-						contentType = "image/png"
-					case "jpg", "peg":
-						contentType = "image/jpeg"
-					}
-				}
-				c.Data(http.StatusOK, contentType, data)
-				return
-			}
-
-			// If file not found, serve index.html for SPA routing
-			data, err = fs.ReadFile(uiFS, "index.html")
+	// Serve embedded UI or proxy to dev server at /ui
+	uiGroup := router.Group("/ui")
+	{
+		if os.Getenv("DEV_MODE") == "true" {
+			// Development mode: proxy to Vite dev server
+			log.Println("Running in development mode - proxying UI to Vite dev server at http://localhost:5173")
+			uiGroup.GET("/*path", func(c *gin.Context) {
+				c.Redirect(http.StatusTemporaryRedirect, "http://localhost:5173"+c.Request.URL.Path)
+			})
+		} else {
+			// Production mode: serve embedded UI
+			uiFS, err := fs.Sub(embeddedUI, "ui/dist")
 			if err != nil {
-				c.String(http.StatusNotFound, "404 page not found")
-				return
+				log.Fatalf("Failed to load embedded UI: %v", err)
 			}
-			c.Data(http.StatusOK, "text/html", data)
-		})
+
+			// Serve all static files and SPA routes under /ui
+			uiGroup.GET("/*path", func(c *gin.Context) {
+				path := c.Param("path")
+
+				// Default to index.html for root
+				if path == "" || path == "/" {
+					path = "/index.html"
+				}
+
+				// Remove leading slash for file system
+				filePath := path[1:]
+
+				// Try to read and serve the file
+				data, err := fs.ReadFile(uiFS, filePath)
+				if err == nil {
+					// Determine content type
+					contentType := "text/html"
+					if len(filePath) > 3 {
+						ext := filePath[len(filePath)-3:]
+						switch ext {
+						case ".js":
+							contentType = "application/javascript"
+						case "css":
+							contentType = "text/css"
+						case "svg":
+							contentType = "image/svg+xml"
+						case "png":
+							contentType = "image/png"
+						case "jpg", "peg":
+							contentType = "image/jpeg"
+						}
+					}
+					c.Data(http.StatusOK, contentType, data)
+					return
+				}
+
+				// If file not found, serve index.html for SPA routing
+				data, err = fs.ReadFile(uiFS, "index.html")
+				if err != nil {
+					c.String(http.StatusNotFound, "404 page not found")
+					return
+				}
+				c.Data(http.StatusOK, "text/html", data)
+			})
+		}
 	}
+
+	// Root redirect to UI
+	router.GET("/", func(c *gin.Context) {
+		c.Redirect(http.StatusMovedPermanently, "/ui/")
+	})
 
 	// Start server
 	// Allow PORT environment variable to override flag
@@ -134,12 +159,18 @@ func main() {
 
 	fmt.Printf("\n🚀 DummyIF Server starting on http://localhost:%s\n", portStr)
 	fmt.Println("📡 Make sure to run with sudo for interface management")
-	fmt.Println("\nAPI Endpoints:")
-	fmt.Println("  POST /api/interface/install   - Install the dummy interface")
-	fmt.Println("  POST /api/interface/uninstall - Uninstall the dummy interface")
-	fmt.Println("  POST /api/interface/open      - Open/enable the interface")
-	fmt.Println("  POST /api/interface/close     - Close/disable the interface")
-	fmt.Println("  GET  /api/interface/status    - Get interface status")
+	fmt.Println("\nAvailable endpoints:")
+	fmt.Printf("  UI:      http://localhost:%s/ui\n", portStr)
+	fmt.Printf("  API:     http://localhost:%s/api\n", portStr)
+	fmt.Printf("  MCP SSE: http://localhost:%s/sse\n", portStr)
+	fmt.Println("\nMCP Tools available:")
+	fmt.Println("  install_interface         - Install a new dummy network interface")
+	fmt.Println("  uninstall_interface       - Uninstall and remove an interface")
+	fmt.Println("  open_interface            - Open an interface and start packet forwarding")
+	fmt.Println("  close_interface           - Close an interface and stop packet forwarding")
+	fmt.Println("  get_status                - Get the status of all interfaces")
+	fmt.Println("  get_logs                  - Get packet logs for a specific interface")
+	fmt.Println("  get_available_interfaces  - Get available network interfaces for routing")
 	fmt.Println("\nPress CTRL+C to stop the server")
 	fmt.Println()
 
